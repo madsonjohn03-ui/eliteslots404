@@ -7,7 +7,7 @@ const crypto = require("crypto");
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-app.use(express.json());
+app.use(express.json({ limit: "5mb" }));
 app.use(express.urlencoded({ extended: true }));
 
 // Admin access is available behind a password, even when the public site is geo-blocked.
@@ -57,8 +57,11 @@ app.use((req, res, next) => {
 
   const isCasinoWrite = (isCasinoCollectionWrite || isCasinoItemWrite) &&
     isAdminAuthorized(req);
+  const isAdminUpload = req.method === "POST" &&
+    req.path === "/api/admin/upload" &&
+    isAdminAuthorized(req);
 
-  if (isAdminShell || isCasinoWrite) return next();
+  if (isAdminShell || isCasinoWrite || isAdminUpload) return next();
 
   return res.status(403).type("html").send(`
     <!doctype html>
@@ -104,6 +107,93 @@ function slugify(text) {
 
 app.get("/api/admin/check", requireAdmin, (req, res) => {
   res.json({ success: true });
+});
+
+app.post("/api/admin/upload", requireAdmin, async (req, res) => {
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!serviceRoleKey) {
+    return res.status(503).json({
+      error: "Image uploads are not configured. Add SUPABASE_SERVICE_ROLE_KEY in Render Environment."
+    });
+  }
+
+  const extensionByMime = {
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "image/gif": "gif"
+  };
+  const mimeType = String(req.body && req.body.mimeType || "").toLowerCase();
+  const extension = extensionByMime[mimeType];
+  const base64 = String(req.body && req.body.base64 || "").replace(/^data:[^,]+,/, "");
+
+  if (!extension || !base64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
+    return res.status(400).json({ error: "Choose a JPG, PNG, WEBP or GIF image." });
+  }
+
+  const imageBuffer = Buffer.from(base64, "base64");
+  if (!imageBuffer.length || imageBuffer.length > 3 * 1024 * 1024) {
+    return res.status(400).json({ error: "The image must be smaller than 3 MB." });
+  }
+
+  const normalizedBase64 = imageBuffer.toString("base64").replace(/=+$/, "");
+  if (normalizedBase64 !== base64.replace(/=+$/, "")) {
+    return res.status(400).json({ error: "The uploaded image data is invalid." });
+  }
+
+  const isValidImage =
+    (mimeType === "image/jpeg" && imageBuffer[0] === 0xff && imageBuffer[1] === 0xd8 && imageBuffer[2] === 0xff) ||
+    (mimeType === "image/png" && imageBuffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) ||
+    (mimeType === "image/webp" && imageBuffer.toString("ascii", 0, 4) === "RIFF" && imageBuffer.toString("ascii", 8, 12) === "WEBP") ||
+    (mimeType === "image/gif" && ["GIF87a", "GIF89a"].includes(imageBuffer.toString("ascii", 0, 6)));
+
+  if (!isValidImage) {
+    return res.status(400).json({ error: "The file content does not match its image type." });
+  }
+
+  try {
+    const storageAdmin = createClient(supabaseUrl, serviceRoleKey, { global: { fetch } });
+    const bucketName = "casino-assets";
+    const { data: bucketInfo, error: bucketCheckError } = await storageAdmin.storage.getBucket(bucketName);
+
+    if (bucketCheckError || !bucketInfo) {
+      const { error: createBucketError } = await storageAdmin.storage.createBucket(bucketName, {
+        public: true,
+        fileSizeLimit: "3MB",
+        allowedMimeTypes: Object.keys(extensionByMime)
+      });
+      if (createBucketError && !/already exists|duplicate/i.test(createBucketError.message || "")) {
+        return res.status(500).json({ error: "Could not prepare image storage: " + createBucketError.message });
+      }
+    } else {
+      const { error: updateBucketError } = await storageAdmin.storage.updateBucket(bucketName, {
+        public: true,
+        fileSizeLimit: "3MB",
+        allowedMimeTypes: Object.keys(extensionByMime)
+      });
+      if (updateBucketError) {
+        return res.status(500).json({ error: "Could not configure image storage: " + updateBucketError.message });
+      }
+    }
+
+    const filePath = "casinos/" + Date.now() + "-" + crypto.randomBytes(6).toString("hex") + "." + extension;
+    const { error: uploadError } = await storageAdmin.storage.from(bucketName).upload(filePath, imageBuffer, {
+      contentType: mimeType,
+      cacheControl: "31536000",
+      upsert: false
+    });
+    if (uploadError) {
+      return res.status(500).json({ error: "Image upload failed: " + uploadError.message });
+    }
+
+    const { data: publicUrlData } = storageAdmin.storage.from(bucketName).getPublicUrl(filePath);
+    if (!publicUrlData || !publicUrlData.publicUrl) {
+      return res.status(500).json({ error: "The image was uploaded, but its public URL could not be created." });
+    }
+    res.json({ success: true, url: publicUrlData.publicUrl });
+  } catch (error) {
+    res.status(500).json({ error: "Image upload failed: " + error.message });
+  }
 });
 
 app.get("/api/casinos", async (req, res) => {
