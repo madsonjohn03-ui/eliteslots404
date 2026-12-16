@@ -133,6 +133,41 @@
       min-height: 24px;
     }
 
+    .upload-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin: 8px auto 12px;
+      max-width: 540px;
+    }
+
+    .upload-row input[type="file"] {
+      background: #fff;
+      color: #111;
+      width: min(340px, 90%);
+    }
+
+    .upload-btn {
+      background: #252b3a;
+      color: #c4b5fd;
+      border: 1px solid rgba(196,181,253,.3);
+      margin-top: 0;
+    }
+
+    .logo-preview {
+      display: block;
+      width: 84px;
+      height: 84px;
+      object-fit: contain;
+      padding: 8px;
+      margin: 8px auto;
+      border-radius: 12px;
+      background: #202636;
+      border: 1px solid rgba(196,181,253,.2);
+    }
+
     .edit-form {
       display: none;
       margin-top: 12px;
@@ -203,7 +238,12 @@
     <input name="link" placeholder="Link" required><br>
     <input name="rating" placeholder="Rating" required><br>
     <input name="sort_order" placeholder="Sort Order (1 = first, 2 = second...)"><br>
-    <input name="logo" placeholder="Logo URL"><br>
+    <input name="logo" id="new-logo-url" placeholder="Logo URL (automatically filled after upload)"><br>
+    <div class="upload-row">
+      <input id="new-logo-file" type="file" accept="image/jpeg,image/png,image/webp,image/gif">
+      <button class="upload-btn" type="button" onclick="uploadNewLogo()">Upload logo</button>
+    </div>
+    <img id="new-logo-preview" class="logo-preview" alt="Logo preview" hidden>
     <input name="badge" placeholder="Badge text (pl. Best for Crypto)"><br>
     <input name="feature_1" placeholder="Feature 1"><br>
     <input name="feature_2" placeholder="Feature 2"><br>
@@ -292,6 +332,74 @@
         .replace(/>/g, "&gt;");
     }
 
+    async function uploadLogo(fileInputId, urlInputId, previewId) {
+      const fileInput = document.getElementById(fileInputId);
+      const file = fileInput && fileInput.files && fileInput.files[0];
+      if (!file) {
+        status.innerText = "Choose an image first.";
+        return;
+      }
+
+      const allowedTypes = ["image/jpeg", "image/png", "image/webp", "image/gif"];
+      if (!allowedTypes.includes(file.type)) {
+        status.innerText = "Only JPG, PNG, WEBP and GIF images are supported.";
+        return;
+      }
+      if (file.size > 3 * 1024 * 1024) {
+        status.innerText = "The image must be smaller than 3 MB.";
+        return;
+      }
+
+      status.innerText = "Uploading image…";
+      try {
+        const base64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const result = String(reader.result || "");
+            resolve(result.includes(",") ? result.split(",")[1] : result);
+          };
+          reader.onerror = () => reject(new Error("Could not read the selected image."));
+          reader.readAsDataURL(file);
+        });
+
+        const res = await fetch("/api/admin/upload", {
+          method: "POST",
+          headers: { ...adminHeaders(), "Content-Type": "application/json" },
+          body: JSON.stringify({ mimeType: file.type, base64 })
+        });
+        if (!res.ok) {
+          status.innerText = await responseError(res, "Image upload failed.");
+          return;
+        }
+
+        const result = await res.json();
+        if (!result.url) {
+          status.innerText = "Upload completed, but no image URL was returned.";
+          return;
+        }
+
+        const urlInput = document.getElementById(urlInputId);
+        const preview = document.getElementById(previewId);
+        if (urlInput) urlInput.value = result.url;
+        if (preview) {
+          preview.src = result.url;
+          preview.hidden = false;
+        }
+        fileInput.value = "";
+        status.innerText = "Image uploaded. The logo URL has been filled in; save the casino to keep the change.";
+      } catch (error) {
+        status.innerText = "Image upload failed: " + error.message;
+      }
+    }
+
+    function uploadNewLogo() {
+      return uploadLogo("new-logo-file", "new-logo-url", "new-logo-preview");
+    }
+
+    function uploadEditLogo(id) {
+      return uploadLogo("edit-logo-file-" + id, "edit-logo-" + id, "edit-logo-preview-" + id);
+    }
+
     async function loadCasinos() {
       try {
         const res = await fetch("/api/casinos", { cache: "no-store" });
@@ -340,6 +448,11 @@
               <input id="edit-rating-${c.id}" value="${escapeHtml(c.rating)}" placeholder="Rating">
               <input id="edit-sort-order-${c.id}" value="${escapeHtml(c.sort_order ?? "")}" placeholder="Sort Order">
               <input id="edit-logo-${c.id}" value="${escapeHtml(c.logo || "")}" placeholder="Logo URL">
+              <div class="upload-row">
+                <input id="edit-logo-file-${c.id}" type="file" accept="image/jpeg,image/png,image/webp,image/gif">
+                <button class="upload-btn" type="button" onclick="uploadEditLogo(${c.id})">Upload logo</button>
+              </div>
+              <img id="edit-logo-preview-${c.id}" class="logo-preview" src="${escapeHtml(c.logo || "")}" alt="Logo preview" ${c.logo ? "" : "hidden"}>
               <input id="edit-badge-${c.id}" value="${escapeHtml(c.badge || "")}" placeholder="Badge text">
               <input id="edit-feature1-${c.id}" value="${escapeHtml(c.feature_1 || "")}" placeholder="Feature 1">
               <input id="edit-feature2-${c.id}" value="${escapeHtml(c.feature_2 || "")}" placeholder="Feature 2">
